@@ -1,5 +1,7 @@
-name: Auto Check-in Pro V3.0
+name: Auto Check-in Pro V4.0 - Test
 
+# Cloudflare 通过 workflow_dispatch 传入调度信息。
+# 普通手动测试无需填写调度参数；本工作流不会点击提交按钮。
 on:
   workflow_dispatch:
     inputs:
@@ -7,108 +9,149 @@ on:
         description: '测试失败邮件（不访问网页）'
         type: boolean
         default: false
-  
+      source:
+        description: '触发来源（手动测试保持 manual）'
+        type: choice
+        options:
+          - manual
+          - cloudflare
+        default: manual
+      slot:
+        description: 'Cloudflare 时段（morning / evening）'
+        type: string
+        default: ''
+      plan_date:
+        description: 'Cloudflare 计划日期（北京时间 YYYY-MM-DD）'
+        type: string
+        default: ''
+      planned_at:
+        description: 'Cloudflare 计划触发时间（ISO UTC）'
+        type: string
+        default: ''
+      dispatched_at:
+        description: 'Cloudflare API 请求时间（ISO UTC）'
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
+# 同一计划日期、时段的任务不并行运行；并非永久去重存储。
 concurrency:
-  group: checkin-${{ github.event.schedule || github.run_id }}
+  group: checkin-v4-${{ inputs.source == 'cloudflare' && format('{0}-{1}', inputs.plan_date, inputs.slot) || github.run_id }}
   cancel-in-progress: false
 
-# 这里仅保存非敏感配置。真实个人信息不写入文件。
 env:
   NAME_PLACEHOLDER: '必填项，请输入'
   ID_PLACEHOLDER: '请输入'
   BUTTON_TEXT: '我来了'
-  SUCCESS_TEXT: '签到成功'
   SMTP_HOST: 'smtp.qq.com'
   SMTP_PORT: '465'
-  # 默认无提交测试；仅用于明确授权的独立测试环境。
-  ALLOW_TEST_SUBMIT: 'false'
-  SCHEDULE: ${{ github.event.schedule }}
+  RUN_SOURCE: ${{ inputs.source }}
+  SLOT: ${{ inputs.slot }}
+  PLAN_DATE: ${{ inputs.plan_date }}
+  PLANNED_AT: ${{ inputs.planned_at }}
+  DISPATCHED_AT: ${{ inputs.dispatched_at }}
 
 jobs:
   auto-checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 12
     steps:
       - name: Test Email
-        if: github.event_name == 'workflow_dispatch' && inputs.test_email == true
+        if: inputs.test_email == true
         run: |
           echo '模拟失败，测试邮件，不访问网页'
           exit 1
 
-      - name: Smart Schedule
+      - name: Validate Schedule
         id: plan
         run: |
-          python3 <<'PY'
-          import hashlib
+          python3 -u <<'PY'
           import os
-          import random
           from datetime import datetime, timedelta, timezone
           from zoneinfo import ZoneInfo
 
-          tz = ZoneInfo('Asia/Shanghai')
-          plans = {
-              '37 7 * * 1-5': ('morning', 7, 37, 8, 0, 20),
-              '7 19 * * 1-5': ('evening', 19, 7, 19, 30, 60),
-          }
-
-          def make_plan(schedule, now):
-              mode, h, m, sh, sm, duration = plans[' '.join(schedule.split())]
-              launch = now.replace(hour=h, minute=m, second=0, microsecond=0)
-              # 以最近一次已到达的工作日计划为准，而不是实际启动当天。
-              while launch > now or launch.weekday() >= 5:
-                  launch -= timedelta(days=1)
-              start = launch.replace(hour=sh, minute=sm)
-              end = start + timedelta(minutes=duration)
-              seed_text = f'{start:%Y-%m-%d}-{mode}'
-              seed = int(hashlib.sha256(seed_text.encode()).hexdigest(), 16)
-              target = start + timedelta(seconds=random.Random(seed).randrange(duration * 60))
-              return mode, launch, start, end, target, seed_text
+          TZ = ZoneInfo('Asia/Shanghai')
+          WINDOWS = {'morning': (480, 500), 'evening': (1170, 1230)}
 
           def output(**values):
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
                   for key, value in values.items():
                       print(f'{key}={value}', file=f)
 
-          def main():
-              now = datetime.now(tz)
-              schedule = os.getenv('SCHEDULE', '')
-              event = os.getenv('GITHUB_EVENT_NAME')
-              print('触发类型:', event)
+          def parse_timestamp(key):
+              try:
+                  value = datetime.fromisoformat(os.environ[key].replace('Z', '+00:00'))
+                  if value.tzinfo is None:
+                      raise ValueError()
+                  return value.astimezone(TZ)
+              except (KeyError, ValueError, OverflowError):
+                  raise RuntimeError(f'{key} 缺失或格式错误') from None
+
+          # 与已部署的 Cloudflare Worker FNV-1a 每日种子算法一致。
+          def seed_hash(seed):
+              value = 2166136261
+              for char in seed:
+                  value = ((value ^ ord(char)) * 16777619) & 0xffffffff
+              return value
+
+          def main(now=None):
+              now = now or datetime.now(TZ)
+              source = os.getenv('RUN_SOURCE', 'manual')
+              print('触发类型: workflow_dispatch')
+              print('调度来源:', source if source in ('manual', 'cloudflare') else 'unknown')
               print('当前北京时间:', now.isoformat())
               print('当前UTC时间:', now.astimezone(timezone.utc).isoformat())
-              print('实际触发Cron:', repr(schedule))
               print('运行尝试编号:', os.getenv('GITHUB_RUN_ATTEMPT', '1'))
-              if event == 'workflow_dispatch':
-                  output(run='true', mode='manual', target='', start='', end='')
+              if os.getenv('GITHUB_EVENT_NAME') != 'workflow_dispatch':
+                  raise RuntimeError('仅允许 workflow_dispatch 触发')
+              if source == 'manual':
+                  output(run='true', mode='manual', start='', end='')
                   print('手动无提交测试；不受工作日限制')
                   return
-              if event != 'schedule' or ' '.join(schedule.split()) not in plans:
-                  raise RuntimeError('未知触发类型或Cron；可能为旧版任务')
-              mode, launch, start, end, target, seed_text = make_plan(schedule, now)
-              print('任务类型:', mode)
-              print('预期触发Cron:', repr(' '.join(schedule.split())))
-              print('推算计划启动北京时间:', launch.isoformat())
-              print('推算启动延迟秒数:', round((now-launch).total_seconds()))
-              print('计划日期:', start.date())
-              print('每日随机种子:', seed_text)
-              print('计划时间:', target.isoformat())
+              if source != 'cloudflare':
+                  raise RuntimeError('未知调度来源')
+              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  raise RuntimeError('定时测试禁止直接重新运行')
+              slot = os.getenv('SLOT', '')
+              if slot not in WINDOWS:
+                  raise RuntimeError('缺少有效时段')
+              planned = parse_timestamp('PLANNED_AT')
+              dispatched = parse_timestamp('DISPATCHED_AT')
+              if planned.date().isoformat() != os.getenv('PLAN_DATE'):
+                  raise RuntimeError('计划日期与触发时间不一致')
+              if planned.weekday() >= 5:
+                  raise RuntimeError('周末不执行定时测试')
+              start_minute, end_minute = WINDOWS[slot]
+              midnight = planned.replace(hour=0, minute=0, second=0, microsecond=0)
+              start = midnight + timedelta(minutes=start_minute)
+              end = midnight + timedelta(minutes=end_minute)
+              seed = f'{planned.date().isoformat()}-{slot}'
+              target = start_minute + seed_hash(seed) % (end_minute - start_minute - 3)
+              if planned.hour * 60 + planned.minute != target:
+                  raise RuntimeError('Cloudflare 计划分钟与随机种子计算不一致')
+              if not start <= planned < end or not start <= dispatched < end:
+                  raise RuntimeError('Cloudflare 触发时间不在测试窗口内')
+              if (dispatched - planned).total_seconds() < -30:
+                  raise RuntimeError('API 请求时间早于计划触发时间')
+              delay = (now - dispatched).total_seconds()
+              if delay < -30:
+                  raise RuntimeError('GitHub 和 Cloudflare 时间异常')
+              print('任务类型:', slot)
+              print('计划日期:', planned.date())
+              print('每日随机种子:', seed)
+              print('Cloudflare 计划时间:', planned.isoformat())
+              print('Cloudflare API 请求时间:', dispatched.isoformat())
+              print('Cloudflare 调度延迟（秒）:', round((dispatched-planned).total_seconds(), 3))
+              print('GitHub 触发至规划步骤开始耗时（秒）:', round(max(0, delay), 3))
               print('时间窗口开始:', start.isoformat())
               print('时间窗口结束:', end.isoformat())
-              output(mode=mode, target=target.isoformat(), start=start.isoformat(), end=end.isoformat())
-              if now.weekday() >= 5 or now >= end or now.date() != start.date():
-                  print('MISSED：任务过期，立即结束，不等待，不访问网页')
-                  raise RuntimeError('已错过计划测试窗口')
-              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
-                  raise RuntimeError('禁止重新执行定时任务')
-              wait = max(0, (target-now).total_seconds())
-              if wait > 83*60:
-                  raise RuntimeError('异常等待超过83分钟')
-              output(run='true')
-              print('有效任务，进入配置检查与浏览器测试')
+              if not start <= now < end:
+                  print('MISSED：已错过测试窗口，不安装浏览器，不访问网页')
+                  raise RuntimeError('任务过期')
+              output(run='true', mode=slot, start=start.isoformat(), end=end.isoformat())
+              print('调度验证通过，开始无提交测试；无需等待')
 
           if __name__ == '__main__':
               main()
@@ -117,27 +160,30 @@ jobs:
       - name: Check Configuration
         if: steps.plan.outputs.run == 'true'
         env:
-          CHECKIN_NAME: ${{ secrets.CHECKIN_NAME }}
-          CHECKIN_ID: ${{ secrets.CHECKIN_ID }}
           CHECKIN_URL: ${{ secrets.CHECKIN_URL }}
           LATITUDE: ${{ secrets.LATITUDE }}
           LONGITUDE: ${{ secrets.LONGITUDE }}
           ACCURACY: ${{ secrets.ACCURACY }}
         run: |
-          python3 <<'PY'
+          python3 -u <<'PY'
+          import math
           import os
           from urllib.parse import urlsplit
-          keys = ('CHECKIN_NAME', 'CHECKIN_ID', 'CHECKIN_URL', 'LATITUDE', 'LONGITUDE', 'ACCURACY')
+
+          keys = ('CHECKIN_URL', 'LATITUDE', 'LONGITUDE', 'ACCURACY')
           missing = [key for key in keys if not os.getenv(key, '').strip()]
           if missing:
               raise RuntimeError('缺少Secrets: ' + ', '.join(missing))
           try:
               url = urlsplit(os.environ['CHECKIN_URL'])
-              assert url.scheme == 'https' and url.hostname
-              assert -90 <= float(os.environ['LATITUDE']) <= 90
-              assert -180 <= float(os.environ['LONGITUDE']) <= 180
-              assert 0 <= float(os.environ['ACCURACY']) < float('inf')
-          except Exception:
+              lat, lon, accuracy = (float(os.environ[k]) for k in keys[1:])
+              if not (
+                  url.scheme == 'https' and url.hostname and
+                  all(math.isfinite(v) for v in (lat, lon, accuracy)) and
+                  -90 <= lat <= 90 and -180 <= lon <= 180 and accuracy >= 0
+              ):
+                  raise ValueError()
+          except (ValueError, OverflowError):
               raise RuntimeError('测试网址或坐标配置格式错误') from None
           print('必要配置检查通过（不输出配置值）')
           PY
@@ -149,40 +195,46 @@ jobs:
           python-version: '3.11'
 
       - name: Install Playwright
-        timeout-minutes: 6
         if: steps.plan.outputs.run == 'true'
+        timeout-minutes: 6
+        env:
+          WINDOW_END: ${{ steps.plan.outputs.end }}
         run: |
+          python -u - <<'PY'
+          import os
+          from datetime import datetime
+          end = os.getenv('WINDOW_END', '')
+          if end and datetime.now().astimezone() >= datetime.fromisoformat(end):
+              raise RuntimeError('测试窗口已结束，取消浏览器安装')
+          PY
           python -m pip install playwright
           python -m playwright install --with-deps chromium
 
-      - name: Auto Check-in
-        timeout-minutes: 90
+      - name: Browser Dry Run
         if: steps.plan.outputs.run == 'true'
+        timeout-minutes: 4
         env:
-          CHECKIN_NAME: ${{ secrets.CHECKIN_NAME }}
-          CHECKIN_ID: ${{ secrets.CHECKIN_ID }}
           CHECKIN_URL: ${{ secrets.CHECKIN_URL }}
           LATITUDE: ${{ secrets.LATITUDE }}
           LONGITUDE: ${{ secrets.LONGITUDE }}
           ACCURACY: ${{ secrets.ACCURACY }}
           MODE: ${{ steps.plan.outputs.mode }}
-          TARGET: ${{ steps.plan.outputs.target }}
           START: ${{ steps.plan.outputs.start }}
           END: ${{ steps.plan.outputs.end }}
         run: |
-          python <<'PY'
+          python -u <<'PY'
           import os
-          import time
-          from datetime import datetime, timedelta
+          from datetime import datetime
           from zoneinfo import ZoneInfo
           from playwright.sync_api import sync_playwright, expect
 
           tz = ZoneInfo('Asia/Shanghai')
-          mode = os.environ['MODE']
-          manual = mode == 'manual'
-          allow_submit = os.environ['ALLOW_TEST_SUBMIT'] == 'true' and not manual
-          name = 'a' if manual else os.environ['CHECKIN_NAME']
-          employee_id = 'b' if manual else os.environ['CHECKIN_ID']
+          manual = os.environ['MODE'] == 'manual'
+          start = None if manual else datetime.fromisoformat(os.environ['START'])
+          end = None if manual else datetime.fromisoformat(os.environ['END'])
+
+          # 仅使用模拟资料；不读取真实姓名/工号，也不执行正式提交。
+          name, employee_id = 'a', 'b'
           lat = float(os.environ['LATITUDE'])
           lon = float(os.environ['LONGITUDE'])
           accuracy = float(os.environ['ACCURACY'])
@@ -190,23 +242,23 @@ jobs:
           def log(message):
               print(f'[{datetime.now(tz):%Y-%m-%d %H:%M:%S}] {message}', flush=True)
 
-          if not manual:
-              target = datetime.fromisoformat(os.environ['TARGET'])
-              start = datetime.fromisoformat(os.environ['START'])
-              end = datetime.fromisoformat(os.environ['END'])
-              if datetime.now(tz) >= end or datetime.now(tz).date() != start.date() or datetime.now(tz).weekday() >= 5:
+          def budget(limit_ms=60000):
+              if manual:
+                  return limit_ms
+              now = datetime.now(tz)
+              if not start <= now < end:
                   raise RuntimeError('已超出测试时间窗口')
-              wait = (target - timedelta(seconds=90) - datetime.now(tz)).total_seconds()
-              if wait > 83*60:
-                  raise RuntimeError('异常等待超过83分钟')
-              if wait > 0:
-                  log(f'等待准备时间：{wait:.0f} 秒')
-                  time.sleep(wait)
+              remaining = int((end - now).total_seconds() * 1000)
+              if remaining <= 0:
+                  raise RuntimeError('已超出测试时间窗口')
+              return min(limit_ms, remaining)
 
-          stage = '启动浏览器'
+          stage = '安装完成后时间校验'
           try:
+              budget()
+              stage = '启动浏览器'
               with sync_playwright() as p:
-                  browser = p.chromium.launch(headless=True)
+                  browser = p.chromium.launch(headless=True, timeout=budget(30000))
                   try:
                       context = browser.new_context(
                           geolocation={'latitude': lat, 'longitude': lon, 'accuracy': accuracy},
@@ -215,78 +267,59 @@ jobs:
                       )
                       page = context.new_page()
                       page.set_default_timeout(60000)
+
                       stage = '打开测试网页'
-                      response = page.goto(os.environ['CHECKIN_URL'], wait_until='domcontentloaded', timeout=60000)
+                      response = page.goto(os.environ['CHECKIN_URL'], wait_until='domcontentloaded',
+                                           timeout=budget())
                       if response is None or response.status >= 400:
                           raise RuntimeError('网页响应异常')
                       log(f'HTTP状态码：{response.status}')
 
                       stage = '识别姓名输入框'
                       name_input = page.get_by_placeholder(os.environ['NAME_PLACEHOLDER'], exact=True)
-                      expect(name_input).to_be_visible(timeout=60000)
-                      expect(name_input).to_have_count(1)
+                      expect(name_input).to_be_visible(timeout=budget())
+                      expect(name_input).to_have_count(1, timeout=budget(5000))
+
                       stage = '识别工号输入框'
                       id_input = page.get_by_placeholder(os.environ['ID_PLACEHOLDER'], exact=True)
-                      expect(id_input).to_be_visible(timeout=60000)
-                      expect(id_input).to_have_count(1)
+                      expect(id_input).to_be_visible(timeout=budget())
+                      expect(id_input).to_have_count(1, timeout=budget(5000))
                       log('动态表单识别通过')
 
-                      stage = '浏览器测试定位验证'
-                      position = page.evaluate('''() => new Promise((resolve, reject) => {
+                      stage = '浏览器模拟定位验证'
+                      position = page.evaluate('''(timeout) => new Promise((resolve, reject) => {
                           navigator.geolocation.getCurrentPosition(p => resolve({
                               latitude: p.coords.latitude, longitude: p.coords.longitude,
                               accuracy: p.coords.accuracy
-                          }), () => reject(new Error('geolocation failed')), {timeout: 10000});
-                      })''')
-                      if abs(position['latitude']-lat)>1e-6 or abs(position['longitude']-lon)>1e-6 or abs(position['accuracy']-accuracy)>1e-6:
-                          raise RuntimeError('测试定位不一致')
-                      log('浏览器测试定位验证通过（不输出坐标）')
+                          }), () => reject(new Error('geolocation failed')), {timeout});
+                      })''', budget(10000))
+                      if any(abs(position[k] - v) > 1e-6 for k, v in (
+                          ('latitude', lat), ('longitude', lon), ('accuracy', accuracy)
+                      )):
+                          raise RuntimeError('模拟定位不一致')
+                      log('浏览器模拟定位验证通过（不输出坐标）')
 
-                      stage = '填写姓名'
-                      name_input.fill(name)
-                      expect(name_input).to_have_value(name)
-                      stage = '填写工号'
-                      id_input.fill(employee_id)
-                      expect(id_input).to_have_value(employee_id)
-                      log('表单填写验证通过（不输出个人信息）')
+                      stage = '填写模拟姓名'
+                      name_input.fill(name, timeout=budget(10000))
+                      expect(name_input).to_have_value(name, timeout=budget(5000))
+                      stage = '填写模拟工号'
+                      id_input.fill(employee_id, timeout=budget(10000))
+                      expect(id_input).to_have_value(employee_id, timeout=budget(5000))
+                      log('模拟表单填写验证通过')
 
                       stage = '识别按钮'
                       button = page.get_by_role('button', name=os.environ['BUTTON_TEXT'], exact=True)
-                      expect(button).to_be_visible(timeout=60000)
-                      expect(button).to_have_count(1)
-                      if not manual:
-                          remaining = (target-datetime.now(tz)).total_seconds()
-                          if remaining > 120:
-                              raise RuntimeError('浏览器阶段异常等待超过120秒')
-                          if remaining > 0:
-                              page.wait_for_timeout(remaining*1000)
-                          now = datetime.now(tz)
-                          if not start <= now < end or now.weekday() >= 5:
-                              raise RuntimeError('已超出测试时间窗口')
-                          log(f'实际测试时间：{now.isoformat()}')
+                      expect(button).to_be_visible(timeout=budget())
+                      expect(button).to_have_count(1, timeout=budget(5000))
 
-                      if not allow_submit:
-                          stage = '按钮可操作性测试'
-                          button.click(trial=True, timeout=10000)
-                          log('PASSED：无提交测试通过，未提交记录')
-                      else:
-                          # 仅在老师明确授权的独立测试表单中使用。
-                          stage = '提交前状态检查'
-                          success = page.get_by_text(os.environ['SUCCESS_TEXT'], exact=True).first
-                          if success.is_visible():
-                              raise RuntimeError('页面已有成功提示')
-                          available_ms = int((end-datetime.now(tz)).total_seconds()*1000)
-                          if available_ms <= 0:
-                              raise RuntimeError('时间窗口已结束')
-                          stage = '授权测试提交'
-                          button.click(timeout=min(5000, available_ms))
-                          stage = '检测提交结果'
-                          success.wait_for(state='visible', timeout=20000)
-                          log('PASSED：检测到测试提交成功提示')
+                      stage = '按钮可操作性测试'
+                      button.click(trial=True, timeout=budget(10000))
+                      budget()
+                      log('PASSED：无提交测试通过；未执行提交按钮点击')
                   finally:
                       browser.close()
           except Exception as exc:
-              # 不输出原始异常：可能包含网址、输入值或他人信息。
+              # 不输出可能含网址、表单内容或个人信息的原始异常。
               log(f'FAILED：{stage}；异常类型：{type(exc).__name__}')
               raise RuntimeError(f'{stage}失败') from None
           PY
@@ -304,7 +337,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           JOB_RESULT: ${{ needs.auto-checkin.result }}
         run: |
-          python3 <<'PY'
+          python3 -u <<'PY'
           import os
           import ssl
           import smtplib
@@ -313,20 +346,31 @@ jobs:
           from email.message import EmailMessage
 
           required = ('SMTP_USER', 'MAIL_TO', 'SMTP_PASSWORD')
-          missing = [key for key in required if not os.getenv(key, '').strip()]
+          missing = [name for name in required if not os.getenv(name, '').strip()]
           if missing:
               raise RuntimeError('缺少邮件Secrets: ' + ', '.join(missing))
-          mode = 'manual' if os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch' else {'37 7 * * 1-5':'morning', '7 19 * * 1-5':'evening'}.get(' '.join(os.getenv('SCHEDULE','').split()), 'unknown')
-          label = {'morning':'上午任务','evening':'晚上任务','manual':'手动测试'}.get(mode, '调度任务')
+          source = os.getenv('RUN_SOURCE', '')
+          label = (
+              {'morning': '上午定时测试', 'evening': '晚上定时测试'}.get(
+                  os.getenv('SLOT', ''), '未知时段')
+              if source == 'cloudflare' else '手动测试'
+          )
           now = datetime.now(ZoneInfo('Asia/Shanghai'))
           url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           msg = EmailMessage()
           msg['Subject'] = f'【自动化测试异常】{label}失败'
           msg['From'] = os.environ['SMTP_USER']
           msg['To'] = os.environ['MAIL_TO']
-          msg.set_content(f'Auto Check-in Pro V3.0\n北京时间：{now:%Y-%m-%d %H:%M:%S}\n任务：{label}\n状态：{os.getenv("JOB_RESULT")}，未确认任务成功\n运行日志：{url}')
+          msg.set_content(
+              'Auto Check-in Pro V4.0 - Test\n'
+              f'北京时间：{now:%Y-%m-%d %H:%M:%S}\n'
+              f'任务：{label}\n'
+              f'状态：{os.getenv("JOB_RESULT")}，未确认测试成功\n'
+              f'运行日志：{url}'
+          )
           try:
-              with smtplib.SMTP_SSL(os.environ['SMTP_HOST'], int(os.environ['SMTP_PORT']), timeout=30, context=ssl.create_default_context()) as server:
+              with smtplib.SMTP_SSL(os.environ['SMTP_HOST'], int(os.environ['SMTP_PORT']),
+                                   timeout=30, context=ssl.create_default_context()) as server:
                   server.login(os.environ['SMTP_USER'], os.environ['SMTP_PASSWORD'])
                   server.send_message(msg)
           except Exception as exc:
