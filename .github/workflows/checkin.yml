@@ -7,12 +7,7 @@ on:
         description: '测试失败邮件（不访问网页）'
         type: boolean
         default: false
-  schedule:
-    # 北京时间工作日，提前23分钟准备。
-    - cron: '37 7 * * 1-5'
-      timezone: 'Asia/Shanghai'
-    - cron: '7 19 * * 1-5'
-      timezone: 'Asia/Shanghai'
+  
 
 permissions:
   contents: read
