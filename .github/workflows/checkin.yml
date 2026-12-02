@@ -1,12 +1,17 @@
-name: Auto Check-in Pro V4.0 - Test
+name: Auto Check-in Pro V4.1.1 - Authorized Test
 
 # Cloudflare 通过 workflow_dispatch 传入调度信息。
-# 普通手动测试无需填写调度参数；本工作流不会点击提交按钮。
+# 仅允许老师明确授权的独立测试表单和测试身份产生测试记录。
+# 普通手动测试默认无提交；定时或手动授权提交需要启用测试开关。
 on:
   workflow_dispatch:
     inputs:
       test_email:
         description: '测试失败邮件（不访问网页）'
+        type: boolean
+        default: false
+      submit_test:
+        description: '手动授权提交测试（仅独立测试表单）'
         type: boolean
         default: false
       source:
@@ -38,13 +43,17 @@ permissions:
 
 # 同一计划日期、时段的任务不并行运行；并非永久去重存储。
 concurrency:
-  group: checkin-v4-${{ inputs.source == 'cloudflare' && format('{0}-{1}', inputs.plan_date, inputs.slot) || github.run_id }}
+  group: checkin-v41-${{ inputs.source == 'cloudflare' && format('{0}-{1}', inputs.plan_date, inputs.slot) || github.run_id }}
   cancel-in-progress: false
 
 env:
   NAME_PLACEHOLDER: '必填项，请输入'
   ID_PLACEHOLDER: '请输入'
   BUTTON_TEXT: '我来了'
+  # 只有授权测试环境才开启；复用已存好的 CHECKIN_* 测试资料。
+  TEST_SUBMIT_ENABLED: ${{ vars.TEST_SUBMIT_ENABLED }}
+  TEST_SUCCESS_TEXT: ${{ vars.TEST_SUCCESS_TEXT || '签到成功' }}
+  SUBMIT_REQUESTED: ${{ inputs.source == 'cloudflare' || inputs.submit_test }}
   SMTP_HOST: 'smtp.qq.com'
   SMTP_PORT: '465'
   RUN_SOURCE: ${{ inputs.source }}
@@ -108,7 +117,7 @@ jobs:
                   raise RuntimeError('仅允许 workflow_dispatch 触发')
               if source == 'manual':
                   output(run='true', mode='manual', start='', end='')
-                  print('手动无提交测试；不受工作日限制')
+                  print('手动测试；是否提交由授权测试开关和 submit_test 决定')
                   return
               if source != 'cloudflare':
                   raise RuntimeError('未知调度来源')
@@ -151,7 +160,7 @@ jobs:
                   print('MISSED：已错过测试窗口，不安装浏览器，不访问网页')
                   raise RuntimeError('任务过期')
               output(run='true', mode=slot, start=start.isoformat(), end=end.isoformat())
-              print('调度验证通过，开始无提交测试；无需等待')
+              print('调度验证通过，进入授权测试；无需等待')
 
           if __name__ == '__main__':
               main()
@@ -161,6 +170,8 @@ jobs:
         if: steps.plan.outputs.run == 'true'
         env:
           CHECKIN_URL: ${{ secrets.CHECKIN_URL }}
+          CHECKIN_NAME: ${{ secrets.CHECKIN_NAME }}
+          CHECKIN_ID: ${{ secrets.CHECKIN_ID }}
           LATITUDE: ${{ secrets.LATITUDE }}
           LONGITUDE: ${{ secrets.LONGITUDE }}
           ACCURACY: ${{ secrets.ACCURACY }}
@@ -170,22 +181,31 @@ jobs:
           import os
           from urllib.parse import urlsplit
 
-          keys = ('CHECKIN_URL', 'LATITUDE', 'LONGITUDE', 'ACCURACY')
+          submit = os.getenv('SUBMIT_REQUESTED', '').lower() == 'true'
+          if submit:
+              if os.getenv('TEST_SUBMIT_ENABLED', '').lower() != 'true':
+                  raise RuntimeError('未启用独立测试表单授权提交')
+              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  raise RuntimeError('禁止直接重新执行可能已提交的任务')
+              keys = ('CHECKIN_URL', 'CHECKIN_NAME', 'CHECKIN_ID',
+                      'LATITUDE', 'LONGITUDE', 'ACCURACY', 'TEST_SUCCESS_TEXT')
+          else:
+              keys = ('CHECKIN_URL', 'LATITUDE', 'LONGITUDE', 'ACCURACY')
           missing = [key for key in keys if not os.getenv(key, '').strip()]
           if missing:
               raise RuntimeError('缺少Secrets: ' + ', '.join(missing))
           try:
               url = urlsplit(os.environ['CHECKIN_URL'])
-              lat, lon, accuracy = (float(os.environ[k]) for k in keys[1:])
+              lat, lon, accuracy = (float(os.environ[k]) for k in ('LATITUDE', 'LONGITUDE', 'ACCURACY'))
               if not (
-                  url.scheme == 'https' and url.hostname and
+                  url.scheme == 'https' and url.hostname and not url.username and not url.password and
                   all(math.isfinite(v) for v in (lat, lon, accuracy)) and
                   -90 <= lat <= 90 and -180 <= lon <= 180 and accuracy >= 0
               ):
                   raise ValueError()
           except (ValueError, OverflowError):
               raise RuntimeError('测试网址或坐标配置格式错误') from None
-          print('必要配置检查通过（不输出配置值）')
+          print('必要配置检查通过（不输出配置值）；模式：' + ('授权提交测试' if submit else '无提交测试'))
           PY
 
       - name: Setup Python
@@ -210,11 +230,13 @@ jobs:
           python -m pip install playwright
           python -m playwright install --with-deps chromium
 
-      - name: Browser Dry Run
+      - name: Browser Test and Confirm
         if: steps.plan.outputs.run == 'true'
         timeout-minutes: 4
         env:
           CHECKIN_URL: ${{ secrets.CHECKIN_URL }}
+          CHECKIN_NAME: ${{ secrets.CHECKIN_NAME }}
+          CHECKIN_ID: ${{ secrets.CHECKIN_ID }}
           LATITUDE: ${{ secrets.LATITUDE }}
           LONGITUDE: ${{ secrets.LONGITUDE }}
           ACCURACY: ${{ secrets.ACCURACY }}
@@ -227,14 +249,33 @@ jobs:
           from datetime import datetime
           from zoneinfo import ZoneInfo
           from playwright.sync_api import sync_playwright, expect
+          from urllib.parse import urlsplit
 
           tz = ZoneInfo('Asia/Shanghai')
           manual = os.environ['MODE'] == 'manual'
           start = None if manual else datetime.fromisoformat(os.environ['START'])
           end = None if manual else datetime.fromisoformat(os.environ['END'])
 
-          # 仅使用模拟资料；不读取真实姓名/工号，也不执行正式提交。
-          name, employee_id = 'a', 'b'
+          submit = os.getenv('SUBMIT_REQUESTED', '').lower() == 'true'
+          if submit:
+              if os.getenv('TEST_SUBMIT_ENABLED', '').lower() != 'true':
+                  raise RuntimeError('未启用独立测试表单授权提交')
+              if os.getenv('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  raise RuntimeError('禁止直接重新执行可能已提交的任务')
+              # 复用旧版 Secrets 中老师授权的测试表单及测试身份。
+              test_url = os.environ['CHECKIN_URL']
+              name = os.environ['CHECKIN_NAME']
+              employee_id = os.environ['CHECKIN_ID']
+              success_text = os.environ['TEST_SUCCESS_TEXT']
+          else:
+              test_url = os.environ['CHECKIN_URL']
+              name, employee_id = 'a', 'b'
+
+          def origin(url):
+              u = urlsplit(url)
+              return u.scheme, u.hostname, u.port or 443
+
+          clicked = False
           lat = float(os.environ['LATITUDE'])
           lon = float(os.environ['LONGITUDE'])
           accuracy = float(os.environ['ACCURACY'])
@@ -269,11 +310,13 @@ jobs:
                       page.set_default_timeout(60000)
 
                       stage = '打开测试网页'
-                      response = page.goto(os.environ['CHECKIN_URL'], wait_until='domcontentloaded',
+                      response = page.goto(test_url, wait_until='domcontentloaded',
                                            timeout=budget())
                       if response is None or response.status >= 400:
                           raise RuntimeError('网页响应异常')
                       log(f'HTTP状态码：{response.status}')
+                      if submit and origin(page.url) != origin(test_url):
+                          raise RuntimeError('测试表单发生跨站跳转；请使用授权测试表单的最终URL')
 
                       stage = '识别姓名输入框'
                       name_input = page.get_by_placeholder(os.environ['NAME_PLACEHOLDER'], exact=True)
@@ -299,13 +342,13 @@ jobs:
                           raise RuntimeError('模拟定位不一致')
                       log('浏览器模拟定位验证通过（不输出坐标）')
 
-                      stage = '填写模拟姓名'
+                      stage = '填写测试姓名'
                       name_input.fill(name, timeout=budget(10000))
                       expect(name_input).to_have_value(name, timeout=budget(5000))
-                      stage = '填写模拟工号'
+                      stage = '填写测试工号'
                       id_input.fill(employee_id, timeout=budget(10000))
                       expect(id_input).to_have_value(employee_id, timeout=budget(5000))
-                      log('模拟表单填写验证通过')
+                      log('表单填写验证通过（不输出测试身份）')
 
                       stage = '识别按钮'
                       button = page.get_by_role('button', name=os.environ['BUTTON_TEXT'], exact=True)
@@ -315,12 +358,29 @@ jobs:
                       stage = '按钮可操作性测试'
                       button.click(trial=True, timeout=budget(10000))
                       budget()
-                      log('PASSED：无提交测试通过；未执行提交按钮点击')
+                      if not submit:
+                          log('DRY_RUN_PASSED：无提交测试通过；未执行提交按钮点击')
+                      else:
+                          stage = '提交前确认'
+                          if origin(page.url) != origin(test_url):
+                              raise RuntimeError('当前页面不属于授权测试站点')
+                          confirmation = page.get_by_text(success_text, exact=True)
+                          # 必须是此次提交产生的新成功提示；已有提示时不点击。
+                          expect(confirmation).not_to_be_visible(timeout=budget(3000))
+                          stage = '授权测试提交'
+                          budget()
+                          clicked = True
+                          button.click(timeout=budget(10000))
+                          stage = '等待本次提交确认'
+                          expect(confirmation).to_be_visible(timeout=budget(20000))
+                          log('TEST_SUBMIT_CONFIRMED：观察到本次测试提交成功提示')
                   finally:
                       browser.close()
           except Exception as exc:
               # 不输出可能含网址、表单内容或个人信息的原始异常。
               log(f'FAILED：{stage}；异常类型：{type(exc).__name__}')
+              if clicked:
+                  log('SUBMIT_UNCONFIRMED：请求可能已发送，请先核对测试后台；禁止盲目重试')
               raise RuntimeError(f'{stage}失败') from None
           PY
 
@@ -362,10 +422,10 @@ jobs:
           msg['From'] = os.environ['SMTP_USER']
           msg['To'] = os.environ['MAIL_TO']
           msg.set_content(
-              'Auto Check-in Pro V4.0 - Test\n'
+              'Auto Check-in Pro V4.1.1 - Authorized Test\n'
               f'北京时间：{now:%Y-%m-%d %H:%M:%S}\n'
               f'任务：{label}\n'
-              f'状态：{os.getenv("JOB_RESULT")}，未确认测试成功\n'
+              f'状态：{os.getenv("JOB_RESULT")}，未确认测试成功；如已尝试提交，请先核对测试后台，不要直接重跑。\n'
               f'运行日志：{url}'
           )
           try:
